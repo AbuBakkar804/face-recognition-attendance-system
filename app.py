@@ -18,6 +18,7 @@ Run with:
 import csv
 import json
 import os
+import shutil
 import sys
 import tkinter as tk
 from datetime import datetime
@@ -441,6 +442,124 @@ def load_dataset_labels():
 
 
 # ============================================================================
+# REMOVING AN EMPLOYEE
+# ============================================================================
+#
+# When somebody leaves the company or the school, their face images must be
+# deleted. Face data is biometric personal information: keeping it after the
+# person has gone serves no purpose and is exactly what the privacy note in the
+# README promises not to do.
+
+def list_registered_employees():
+    """
+    Build a list describing everybody currently registered.
+
+    It reads the dataset folders rather than only labels.json, so a folder left
+    behind without a label entry (or the other way round) is still visible and
+    can be cleaned up.
+    """
+    labels = load_dataset_labels()
+    employees = {}
+
+    # Employees that have a dataset folder.
+    if os.path.isdir(DATASET_DIR):
+        for entry in sorted(os.listdir(DATASET_DIR)):
+            folder_path = os.path.join(DATASET_DIR, entry)
+            if not os.path.isdir(folder_path) or "_" not in entry:
+                continue
+            id_part = entry.split("_", 1)[0]
+            if not id_part.isdigit():
+                continue
+            image_count = len([f for f in os.listdir(folder_path)
+                               if f.lower().endswith((".jpg", ".jpeg", ".png"))])
+            employees[id_part] = {
+                "id": id_part,
+                "name": labels.get(id_part, entry.split("_", 1)[1]),
+                "folder": folder_path,
+                "images": image_count,
+            }
+
+    # Employees that appear in labels.json but have no folder any more.
+    for employee_id, name in labels.items():
+        if employee_id not in employees:
+            employees[employee_id] = {
+                "id": employee_id,
+                "name": name,
+                "folder": None,
+                "images": 0,
+            }
+
+    return [employees[key] for key in sorted(employees, key=int)]
+
+
+def count_attendance_records(employee_id):
+    """How many attendance rows exist for this employee."""
+    return sum(1 for row in read_attendance_rows()
+               if row and str(row[0]).strip() == str(employee_id))
+
+
+def delete_attendance_records(employee_id):
+    """
+    Rewrite attendance.csv without this employee's rows.
+    Returns how many rows were removed.
+    """
+    rows = read_attendance_rows()
+    kept = [row for row in rows if not (row and
+                                        str(row[0]).strip() == str(employee_id))]
+    removed = len(rows) - len(kept)
+
+    with open(ATTENDANCE_FILE, "w", newline="", encoding="utf-8") as file_handle:
+        writer = csv.writer(file_handle)
+        writer.writerow(CSV_HEADER)
+        writer.writerows(kept)
+    return removed
+
+
+def delete_employee(employee_id, remove_attendance=False):
+    """
+    Permanently remove one employee.
+
+    Always deletes: the folder of face images, and the entry in labels.json.
+    Optionally deletes: their rows in attendance.csv.
+
+    Returns a dictionary describing exactly what was removed.
+    """
+    employee_id = str(employee_id)
+    labels = load_dataset_labels()
+    name = labels.get(employee_id, f"ID {employee_id}")
+
+    deleted_images = 0
+    folder_removed = False
+
+    # --- Delete the face images ------------------------------------------
+    folder = find_employee_folder(employee_id)
+    if folder is not None and os.path.isdir(folder):
+        deleted_images = len([f for f in os.listdir(folder)
+                              if f.lower().endswith((".jpg", ".jpeg", ".png"))])
+        shutil.rmtree(folder)
+        folder_removed = True
+
+    # --- Remove them from the employee list --------------------------------
+    if employee_id in labels:
+        del labels[employee_id]
+        save_labels(labels)
+
+    # --- Optionally remove their attendance history ------------------------
+    removed_records = 0
+    if remove_attendance:
+        removed_records = delete_attendance_records(employee_id)
+
+    return {
+        "id": employee_id,
+        "name": name,
+        "deleted_images": deleted_images,
+        "folder_removed": folder_removed,
+        "removed_records": removed_records,
+        "employees_left": len(labels),
+    }
+
+
+# ============================================================================
 # MAIN APPLICATION
 # ============================================================================
 
@@ -538,16 +657,20 @@ class AttendanceApp:
         self.add_button = self.make_button(buttons, "Add Employee",
                                            self.open_add_employee_window,
                                            COLOR_ACCENT)
+        self.manage_button = self.make_button(buttons, "Manage Employees",
+                                              self.open_manage_employees_window,
+                                              COLOR_ACCENT)
         self.train_button = self.make_button(buttons, "Retrain Model",
                                              self.retrain_model, COLOR_WARN)
         self.exit_button = self.make_button(buttons, "Exit",
                                             self.on_exit, COLOR_ERROR)
 
-        # Two rows of three keeps the buttons inside the width of the video.
+        # Two rows of four keeps the buttons inside the width of the video.
         self.start_button.grid(row=0, column=0, padx=5, pady=4)
         self.stop_button.grid(row=0, column=1, padx=5, pady=4)
         self.view_button.grid(row=0, column=2, padx=5, pady=4)
-        self.add_button.grid(row=1, column=0, padx=5, pady=4)
+        self.add_button.grid(row=0, column=3, padx=5, pady=4)
+        self.manage_button.grid(row=1, column=0, padx=5, pady=4)
         self.train_button.grid(row=1, column=1, padx=5, pady=4)
         self.exit_button.grid(row=1, column=2, padx=5, pady=4)
         self.stop_button.configure(state="disabled")
@@ -1335,6 +1458,282 @@ class AttendanceApp:
         parent.wait_window(window)  # wait here until the window closes
 
         return collected
+
+    # ------------------------------------------------------------------
+    # Managing and removing employees
+    # ------------------------------------------------------------------
+
+    def open_manage_employees_window(self):
+        """
+        Show everybody who is registered, and allow an employee who has left
+        to be removed together with their face images.
+        """
+        window = tk.Toplevel(self.root)
+        window.title("Manage Employees")
+        window.configure(bg=COLOR_BG)
+        window.geometry("720x520")
+
+        tk.Label(window, text="Registered Employees", bg=COLOR_BG,
+                 fg=COLOR_TEXT, font=("Segoe UI", 15, "bold")).pack(pady=(14, 2))
+        tk.Label(window,
+                 text="Remove an employee when they leave. Their face images "
+                      "are deleted permanently.",
+                 bg=COLOR_BG, fg=COLOR_MUTED, font=("Segoe UI", 9)).pack()
+
+        table_frame = tk.Frame(window, bg=COLOR_BG)
+        table_frame.pack(fill="both", expand=True, padx=16, pady=12)
+
+        columns = ["Employee ID", "Name", "Face Images", "Attendance Records"]
+        style = ttk.Style(window)
+        style.theme_use("clam")
+        style.configure("Manage.Treeview", background="#11161f",
+                        fieldbackground="#11161f", foreground=COLOR_TEXT,
+                        rowheight=28, borderwidth=0)
+        style.configure("Manage.Treeview.Heading", background=COLOR_PANEL,
+                        foreground=COLOR_ACCENT, font=("Segoe UI", 10, "bold"))
+
+        tree = ttk.Treeview(table_frame, columns=columns, show="headings",
+                            style="Manage.Treeview", selectmode="browse")
+        for column in columns:
+            tree.heading(column, text=column)
+            tree.column(column, anchor="center", width=160)
+
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical",
+                                  command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        info_label = tk.Label(window, text="", bg=COLOR_BG, fg=COLOR_MUTED,
+                              font=("Segoe UI", 9), wraplength=680,
+                              justify="left")
+        info_label.pack(padx=16, anchor="w")
+
+        def load_employees():
+            """Fill the table from the dataset folder."""
+            for item in tree.get_children():
+                tree.delete(item)
+            employees = list_registered_employees()
+            for employee in employees:
+                tree.insert("", "end", iid=employee["id"], values=(
+                    employee["id"],
+                    employee["name"],
+                    employee["images"],
+                    count_attendance_records(employee["id"]),
+                ))
+            if not employees:
+                info_label.configure(
+                    text="Nobody is registered yet. Use 'Add Employee' first.",
+                    fg=COLOR_WARN)
+            else:
+                info_label.configure(
+                    text=f"{len(employees)} employee(s) registered. "
+                         f"Select one to remove them.",
+                    fg=COLOR_MUTED)
+            return employees
+
+        load_employees()
+
+        # ---- Deleting ------------------------------------------------------
+
+        def remove_selected():
+            selection = tree.selection()
+            if not selection:
+                messagebox.showinfo(
+                    "Nobody selected",
+                    "Please select the employee you want to remove.",
+                    parent=window)
+                return
+
+            employee_id = selection[0]
+            values = tree.item(employee_id, "values")
+            employee_name = values[1]
+            image_count = values[2]
+            record_count = values[3]
+
+            confirm_window = tk.Toplevel(window)
+            confirm_window.title("Remove Employee")
+            confirm_window.configure(bg=COLOR_BG)
+            confirm_window.resizable(False, False)
+
+            tk.Label(confirm_window, text=f"Remove {employee_name}?",
+                     bg=COLOR_BG, fg=COLOR_ERROR,
+                     font=("Segoe UI", 14, "bold")).pack(pady=(18, 6), padx=26)
+
+            tk.Label(confirm_window,
+                     text=(f"Employee ID: {employee_id}\n"
+                           f"{image_count} face image(s) will be deleted "
+                           f"permanently.\n\n"
+                           f"This cannot be undone. To register them again "
+                           f"later,\ntheir photos would have to be captured "
+                           f"from scratch."),
+                     bg=COLOR_BG, fg=COLOR_TEXT, font=("Segoe UI", 10),
+                     justify="left").pack(padx=26, pady=(0, 14))
+
+            # Attendance history is a separate decision from face data. Most
+            # organisations must keep the attendance record for a period even
+            # after the person has left, so this is OFF by default.
+            delete_records = tk.BooleanVar(value=False)
+            tk.Checkbutton(
+                confirm_window,
+                text=f"Also delete their {record_count} attendance record(s)",
+                variable=delete_records, bg=COLOR_BG, fg=COLOR_TEXT,
+                selectcolor="#11161f", activebackground=COLOR_BG,
+                activeforeground=COLOR_TEXT, font=("Segoe UI", 9),
+            ).pack(padx=26, anchor="w")
+
+            tk.Label(confirm_window,
+                     text="Leave this unticked to keep the attendance history\n"
+                          "for your records. Only the face data is removed.",
+                     bg=COLOR_BG, fg=COLOR_MUTED, font=("Segoe UI", 8),
+                     justify="left").pack(padx=(48, 26), anchor="w",
+                                          pady=(0, 14))
+
+            def do_delete():
+                # The model file is about to change, so release the camera.
+                if self.is_running:
+                    self.stop_camera()
+
+                result = delete_employee(employee_id,
+                                         remove_attendance=delete_records.get())
+                confirm_window.destroy()
+
+                self.labels = load_dataset_labels()
+                self.marked_today = get_ids_marked_today()
+                self.refresh_summary()
+                load_employees()
+
+                message = (f"{result['name']} has been removed.\n\n"
+                           f"Face images deleted: {result['deleted_images']}\n")
+                if result["removed_records"]:
+                    message += (f"Attendance records deleted: "
+                                f"{result['removed_records']}\n")
+                else:
+                    message += "Attendance history kept.\n"
+
+                self.log(f"{result['name']} (ID {result['id']}) removed - "
+                         f"{result['deleted_images']} image(s) deleted.")
+
+                # --- The trained model still contains this person -----------
+                if result["employees_left"] == 0:
+                    # Nobody is left, so throw the model away entirely.
+                    # Leaving it in place would let a deleted person still be
+                    # recognized, which is the whole thing we are preventing.
+                    for path in (TRAINER_FILE, TRAINER_LABELS_FILE):
+                        if os.path.exists(path):
+                            os.remove(path)
+                    self.recognizer = None
+                    self.set_status("No employees registered", COLOR_WARN)
+                    self.log("Trained model deleted - no employees left.")
+                    messagebox.showinfo(
+                        "Employee removed",
+                        message + "\nNobody is registered any more, so the "
+                                  "trained model has been deleted too.",
+                        parent=window)
+                    return
+
+                retrain = messagebox.askyesno(
+                    "Employee removed",
+                    message + f"\nThe trained model still contains "
+                              f"{result['name']}'s face until it is rebuilt.\n\n"
+                              f"Retrain now?",
+                    parent=window)
+                if retrain:
+                    self.retrain_model()
+
+            button_row = tk.Frame(confirm_window, bg=COLOR_BG)
+            button_row.pack(pady=(0, 18))
+            self.make_button(button_row, "Delete Permanently", do_delete,
+                             COLOR_ERROR).grid(row=0, column=0, padx=6)
+            self.make_button(button_row, "Cancel", confirm_window.destroy,
+                             COLOR_MUTED).grid(row=0, column=1, padx=6)
+
+            confirm_window.transient(window)
+            confirm_window.grab_set()
+
+        # ---- Viewing somebody's stored images --------------------------------
+
+        def view_photos():
+            """Show the face images currently stored for the selected person."""
+            selection = tree.selection()
+            if not selection:
+                messagebox.showinfo(
+                    "Nobody selected",
+                    "Please select an employee first.", parent=window)
+                return
+
+            employee_id = selection[0]
+            employee_name = tree.item(employee_id, "values")[1]
+            folder = find_employee_folder(employee_id)
+            if folder is None or not os.path.isdir(folder):
+                messagebox.showinfo(
+                    "No images",
+                    f"There are no stored images for {employee_name}.",
+                    parent=window)
+                return
+
+            image_names = sorted(f for f in os.listdir(folder)
+                                 if f.lower().endswith((".jpg", ".jpeg", ".png")))
+            if not image_names:
+                messagebox.showinfo("No images",
+                                    f"The folder for {employee_name} is empty.",
+                                    parent=window)
+                return
+
+            preview_window = tk.Toplevel(window)
+            preview_window.title(f"Stored Images - {employee_name}")
+            preview_window.configure(bg=COLOR_BG)
+
+            tk.Label(preview_window,
+                     text=f"{employee_name} - {len(image_names)} stored image(s)",
+                     bg=COLOR_BG, fg=COLOR_TEXT,
+                     font=("Segoe UI", 13, "bold")).pack(pady=(14, 4))
+            tk.Label(preview_window, text=folder, bg=COLOR_BG, fg=COLOR_MUTED,
+                     font=("Segoe UI", 8)).pack(pady=(0, 10))
+
+            grid_frame = tk.Frame(preview_window, bg=COLOR_BG)
+            grid_frame.pack(padx=16, pady=(0, 12))
+
+            # Show the first 24 as small thumbnails - enough to check the
+            # quality of the dataset without loading hundreds of files.
+            thumbnails = []
+            for index, image_name in enumerate(image_names[:24]):
+                try:
+                    thumb = Image.open(os.path.join(folder, image_name))
+                    thumb.thumbnail((90, 90))
+                    photo = ImageTk.PhotoImage(thumb)
+                except (OSError, ValueError):
+                    continue
+                thumbnails.append(photo)   # keep a reference or Tk discards it
+                tk.Label(grid_frame, image=photo, bg=COLOR_BG,
+                         borderwidth=2, relief="flat").grid(
+                             row=index // 8, column=index % 8, padx=3, pady=3)
+            preview_window.thumbnails = thumbnails
+
+            if len(image_names) > 24:
+                tk.Label(preview_window,
+                         text=f"(showing the first 24 of {len(image_names)})",
+                         bg=COLOR_BG, fg=COLOR_MUTED,
+                         font=("Segoe UI", 8)).pack()
+
+            self.make_button(preview_window, "Close",
+                             preview_window.destroy, COLOR_MUTED).pack(pady=14)
+            preview_window.transient(window)
+
+        # ---- Buttons ---------------------------------------------------------
+
+        button_row = tk.Frame(window, bg=COLOR_BG)
+        button_row.pack(pady=14)
+        self.make_button(button_row, "View Photos", view_photos,
+                         COLOR_ACCENT).grid(row=0, column=0, padx=5)
+        self.make_button(button_row, "Remove Employee", remove_selected,
+                         COLOR_ERROR).grid(row=0, column=1, padx=5)
+        self.make_button(button_row, "Refresh", load_employees,
+                         COLOR_ACCENT).grid(row=0, column=2, padx=5)
+        self.make_button(button_row, "Close", window.destroy,
+                         COLOR_MUTED).grid(row=0, column=3, padx=5)
+
+        window.transient(self.root)
 
     # ------------------------------------------------------------------
     # Retraining from inside the application
