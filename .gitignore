@@ -1,0 +1,10 @@
+# Biometric data - never commit real face images or attendance records
+dataset/
+attendance/
+trainer/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc

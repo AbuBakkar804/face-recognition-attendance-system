@@ -1,0 +1,15 @@
+# AI Facial Recognition Employee Attendance System
+# Install with:  pip install -r requirements.txt
+#
+# IMPORTANT: opencv-contrib-python (NOT opencv-python).
+# The LBPH face recognizer lives in cv2.face, which only ships with contrib.
+#
+# The version is capped below 5.0.0 because OpenCV 5 no longer bundles the
+# haarcascade XML files in cv2/data, which this project needs.
+opencv-contrib-python>=4.8.0,<5.0.0
+numpy>=1.24.0
+Pillow>=10.0.0
+
+# Tkinter is NOT listed here on purpose - it is part of the Python standard
+# library on Windows and macOS. On Debian/Ubuntu install it with:
+#     sudo apt install python3-tk
